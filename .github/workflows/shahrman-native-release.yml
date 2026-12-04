@@ -78,16 +78,6 @@ jobs:
           PUSH_IMAGE: "1"
         run: bash ./build.sh
 
-      - name: Make images public for Stage pulls
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for image in api frontend assist; do
-            gh api --method PATCH \
-              "/user/packages/container/openreplay-persian%2F${image}" \
-              --field visibility=public
-          done
-
       - name: Publish pinned Assist package release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
