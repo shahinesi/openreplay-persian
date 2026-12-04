@@ -58,7 +58,7 @@ jobs:
           IMAGE_TAG: ${{ env.IMAGE_TAG }}
           DOCKER_REPO: ${{ env.DOCKER_REPO }}
           PUSH_IMAGE: "1"
-        run: ./build.sh "" api
+        run: bash ./build.sh "" api
 
       - name: Build and publish OpenReplay frontend image
         working-directory: frontend
@@ -67,7 +67,7 @@ jobs:
           IMAGE_TAG: ${{ env.IMAGE_TAG }}
           DOCKER_REPO: ${{ env.DOCKER_REPO }}
           PUSH_IMAGE: "1"
-        run: ./build.sh
+        run: bash ./build.sh
 
       - name: Build and publish Assist Server image
         working-directory: assist
@@ -76,7 +76,7 @@ jobs:
           IMAGE_TAG: ${{ env.IMAGE_TAG }}
           DOCKER_REPO: ${{ env.DOCKER_REPO }}
           PUSH_IMAGE: "1"
-        run: ./build.sh
+        run: bash ./build.sh
 
       - name: Make images public for Stage pulls
         env:
