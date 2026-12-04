@@ -44,7 +44,9 @@ jobs:
         working-directory: tracker
         run: |
           bun install --frozen-lockfile
-          cd tracker-assist
+          cd tracker
+          bun run build
+          cd ../tracker-assist
           bun run build
           bun run test --runInBand
           npm pack --pack-destination "$RUNNER_TEMP"
