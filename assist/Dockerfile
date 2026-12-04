@@ -1,5 +1,6 @@
 FROM node:26-alpine
 LABEL Maintainer="Zavorotynskiy Alexander <zavorotynskiy@pm.me>"
+LABEL org.opencontainers.image.source="https://github.com/shahinesi/openreplay-persian"
 RUN apk add --no-cache tini
 
 ARG envarg

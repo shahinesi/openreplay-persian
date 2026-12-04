@@ -1,7 +1,8 @@
 {
-  "name": "@openreplay/tracker-assist",
+  "name": "@openreplay/tracker-assist-persian",
   "description": "Tracker plugin for screen assistance through the WebRTC",
-  "version": "11.0.21",
+  "version": "11.0.21-persian.0",
+  "files": ["lib", "cjs", "README.md", "LICENSE"],
   "keywords": [
     "WebRTC",
     "assistance",

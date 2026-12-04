@@ -25,6 +25,7 @@ ARG GIT_SHA
 ARG GSSAPI=false
 LABEL GIT_SHA=$GIT_SHA
 LABEL GSSAPI=$GSSAPI
+LABEL org.opencontainers.image.source="https://github.com/shahinesi/openreplay-persian"
 
 RUN apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community ca-certificates librdkafka-dev cyrus-sasl cyrus-sasl-gssapiv2 krb5 "brotli-libs>=1.2.1-r0" "libcurl>=8.23.0-r0"
 RUN adduser -u 1001 openreplay -D

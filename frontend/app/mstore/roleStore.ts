@@ -10,6 +10,7 @@ const permissions = (t: TFunction) => [
   { text: t('Developer Tools'), value: 'DEV_TOOLS' },
   { text: t('Dashboard'), value: 'METRICS' },
   { text: t('Assist (Live)'), value: 'ASSIST_LIVE' },
+  { text: t('Assist (Remote Control)'), value: 'ASSIST_CONTROL' },
   { text: t('Assist (Call)'), value: 'ASSIST_CALL' },
   { text: t('Spots'), value: 'SPOT' },
   { text: t('Change Spot Visibility'), value: 'SPOT_PUBLIC' },

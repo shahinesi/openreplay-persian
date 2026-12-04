@@ -83,7 +83,7 @@ func (e *handlersImpl) getReplay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		e.log.Info(r.Context(), "stored session not found, checking assist for live session")
-		liveData, liveErr := e.assist.GetLiveSessionByID(projID, sessID, hasAssistPermission(currUser, "ASSIST_CALL"))
+		liveData, liveErr := e.assist.GetLiveSessionByID(projID, sessID, currUser.GetIDAsString(), currUser.Name, currUser.Email, hasAssistPermission(currUser, "ASSIST_LIVE"), hasAssistPermission(currUser, "ASSIST_CONTROL"), hasAssistPermission(currUser, "ASSIST_CALL"))
 		if liveErr != nil {
 			if errors.Is(liveErr, assist.ErrNoLiveSession) {
 				e.responser.ResponseWithError(e.log, r.Context(), w, http.StatusNotFound, errors.New("session not found"), startTime, r.URL.Path, bodySize)
@@ -167,7 +167,7 @@ func (e *handlersImpl) getLiveSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	currUser := api.GetUser(r)
-	data, err := e.assist.GetLiveSessionByID(projID, sessionID, hasAssistPermission(currUser, "ASSIST_CALL"))
+	data, err := e.assist.GetLiveSessionByID(projID, sessionID, currUser.GetIDAsString(), currUser.Name, currUser.Email, hasAssistPermission(currUser, "ASSIST_LIVE"), hasAssistPermission(currUser, "ASSIST_CONTROL"), hasAssistPermission(currUser, "ASSIST_CALL"))
 	if err != nil {
 		if !errors.Is(err, assist.ErrNoLiveSession) {
 			e.log.Error(r.Context(), "Error getting live session: %v", err)

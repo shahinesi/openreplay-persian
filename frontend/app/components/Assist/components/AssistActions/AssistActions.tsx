@@ -54,9 +54,12 @@ function AssistActions({ userId, isCallActive, agentIds }: Props) {
   const { player, store } = React.useContext<ILivePlayerContext>(PlayerContext);
   const { sessionStore, userStore } = useStore();
   const permissions = userStore.account.permissions || [];
-  const hasPermission =
+  const hasCallPermission =
     permissions.includes('ASSIST_CALL') ||
     permissions.includes('SERVICE_ASSIST_CALL');
+  const hasControlPermission =
+    permissions.includes('ASSIST_CONTROL') ||
+    permissions.includes('SERVICE_ASSIST_CONTROL');
   const { isEnterprise } = userStore;
   const agentId = userStore.account.id;
   const { userDisplayName } = sessionStore.current;
@@ -93,7 +96,10 @@ function AssistActions({ userId, isCallActive, agentIds }: Props) {
   const callRequesting = calling === CallingState.Connecting;
   const cannotCall =
     peerConnectionStatus !== ConnectionStatus.Connected ||
-    (isEnterprise && !hasPermission);
+    (isEnterprise && !hasCallPermission);
+  const cannotControl =
+    peerConnectionStatus !== ConnectionStatus.Connected ||
+    (isEnterprise && !hasControlPermission);
 
   const remoteRequesting =
     remoteControlStatus === RemoteControlStatus.Requesting;
@@ -239,7 +245,7 @@ function AssistActions({ userId, isCallActive, agentIds }: Props) {
         <>
           <div
             className={cn('cursor-pointer p-2 flex items-center', {
-              [stl.disabled]: cannotCall || !livePlay,
+              [stl.disabled]: cannotControl || !livePlay,
             })}
             onClick={() => toggleAnnotation(!annotating)}
             role="button"
@@ -269,7 +275,7 @@ function AssistActions({ userId, isCallActive, agentIds }: Props) {
         <div
           className={cn('cursor-pointer p-2 flex items-center', {
             [stl.disabled]:
-              cannotCall || !livePlay || callRequesting || remoteRequesting,
+              cannotControl || !livePlay || callRequesting || remoteRequesting,
           })}
           onClick={requestControl}
           role="button"
@@ -295,7 +301,7 @@ function AssistActions({ userId, isCallActive, agentIds }: Props) {
         title={
           onCall
             ? ''
-            : cannotCall
+            : cannotControl
               ? t("You don't have the permissions to perform this action.")
               : `${t('Call')} ${userId || t('User')}`
         }

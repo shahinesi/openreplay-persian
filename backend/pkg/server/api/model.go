@@ -8,6 +8,7 @@ const (
 	DEV_TOOLS       string = "DEV_TOOLS"
 	METRICS         string = "METRICS"
 	ASSIST_LIVE     string = "ASSIST_LIVE"
+	ASSIST_CONTROL  string = "ASSIST_CONTROL"
 	ASSIST_CALL     string = "ASSIST_CALL"
 	FEATURE_FLAGS   string = "FEATURE_FLAGS"
 	SPOT            string = "SPOT"

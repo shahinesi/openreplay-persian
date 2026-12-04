@@ -69,7 +69,31 @@ interface AgentInfo {
   socketId?: string;
 }
 
+export type SupportConsentPermission = "view" | "control" | "call";
+export interface SupportConsentRequest {
+  projectKey: string;
+  sessionId: string;
+  userId: string;
+  agentId: string;
+  supportTeamId?: string;
+  agentName?: string;
+  agentEmail?: string;
+  permission: SupportConsentPermission;
+}
+export interface SupportConsentResult {
+  allowed: boolean;
+  /** Short-lived, signed grant. The Assist server must validate it before forwarding scoped events. */
+  consentToken?: string;
+  expiresAt?: string;
+  reason?: string;
+}
+export type SupportConsentProvider = (
+  request: SupportConsentRequest,
+) => Promise<SupportConsentResult>;
+
 export interface Options {
+  /** Backend authorization bridge. Missing/denied grants fail closed without an Assist confirmation dialog. */
+  supportConsentProvider?: SupportConsentProvider;
   onAgentConnect: StartEndCallback;
   onCallStart: StartEndCallback;
   onRemoteControlStart: StartEndCallback;
@@ -135,6 +159,7 @@ export interface Options {
    * @default false
    */
   requestConfirm: boolean;
+  supportTeamId?: string;
 }
 
 enum CallingState {
@@ -173,6 +198,11 @@ export default class Assist {
   private config: RTCIceServer[] | undefined;
   private sessionConfirmed = false;
   private sessionConfirmWindow: ConfirmWindow | null = null;
+  private sessionAuthorizationPending = false;
+  private readonly supportConsentTokens = new Map<string, { permission: SupportConsentPermission; consentToken: string }>();
+  private readonly supportConsentAckWaiters = new Map<string, { resolve: (accepted: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
+  private readonly rejectedSupportConsentAgents = new Set<string>();
+  private supportConsentRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private readonly options: Options;
   private readonly canvasMap: Map<number, Canvas> = new Map();
   private iceCandidatesBuffer: Map<string, RTCIceCandidateInit[]> = new Map();
@@ -369,8 +399,33 @@ export default class Assist {
       sessionStorage.removeItem(SS_CONFIRM_KEY);
       this.sessionConfirmed = false;
     }
+    for (const [key, grant] of this.supportConsentTokens) {
+      const agentId = key.slice(0, key.lastIndexOf(":"));
+      this.emit("support_consent_revoked", {
+        agentId,
+        permission: grant.permission,
+      }, true);
+    }
+    this.supportConsentTokens.clear();
+    this.rejectedSupportConsentAgents.clear();
     this.clean();
   }
+
+  /** Revoke a backend-persisted ShahrMan grant immediately for this tab. */
+  public revokeSupportConsent = (agentId: string, permission: SupportConsentPermission) => {
+    const key = `${agentId}:${permission}`;
+    this.supportConsentTokens.delete(key);
+    this.rejectedSupportConsentAgents.add(key);
+    this.emit("support_consent_revoked", { agentId, permission }, true);
+    if (permission === "control") {
+      this.remoteControl?.releaseControl();
+      return;
+    }
+    if (permission === "view") {
+      this.remoteControl?.releaseControl();
+      this.stop();
+    }
+  };
 
   /**
    * (Re)starts assist. No-op if the tracker itself isn't active yet (assist
@@ -426,14 +481,62 @@ export default class Assist {
    * requestConfirm mode: shows the confirmation popup (once) and tells the
    * connected agents the session is waiting for the user's approval.
    */
-  private requestSessionConfirm = (agentInfo?: AgentInfo) => {
+  private requestSessionConfirm = async (agentInfo?: AgentInfo) => {
     if (this.sessionApproved) {
       return;
     }
     // let every agent (including ones connecting while the popup is already
     // shown) know the session is waiting for user confirmation
     this.emit("session_confirm_pending", undefined, true);
-    if (this.sessionConfirmWindow) {
+    if (this.sessionConfirmWindow || this.sessionAuthorizationPending) {
+      return;
+    }
+    const provider = this.options.supportConsentProvider;
+    if (provider && !this.rejectedSupportConsentAgents.has(`${String(agentInfo?.id || "")}:view`)) {
+      this.sessionAuthorizationPending = true;
+      try {
+        const request = this.createConsentRequest("view", agentInfo);
+        const grant = request.projectKey && request.sessionId && request.userId && request.agentId
+          ? await provider(request)
+          : { allowed: false };
+        if (grant.allowed && this.isUsableConsentGrant(grant) &&
+            await this.sendSupportConsentGrant(String(agentInfo?.id || ""), "view", grant.consentToken!)) {
+          this.sessionConfirmed = true;
+          sessionStorage.setItem(SS_CONFIRM_KEY, "1");
+          this.supportConsentTokens.set(`${String(agentInfo?.id || "")}:view`, {
+            permission: "view",
+            consentToken: grant.consentToken!,
+          });
+          this.emit("session_confirm_accepted", {
+            agentId: String(agentInfo?.id || ""),
+            source: "backend-consent",
+          }, true);
+          try {
+            this.options.onSessionConfirmApprove?.({
+              ...(agentInfo || {}),
+              __supportConsentSource: "backend-consent",
+            });
+          } catch (e) {
+            this.app.debug.error(e);
+          }
+          this.restartTracking(() =>
+            this.remoteControl?.reconnect(Object.keys(this.agents)),
+          );
+          return;
+        }
+      } catch (e) {
+        this.app.debug.warn("ShahrMan view consent authorization failed", e);
+      } finally {
+        this.sessionAuthorizationPending = false;
+      }
+    }
+    if (provider) {
+      this.emit("session_confirm_rejected", { agentId: String(agentInfo?.id || ""), source: "backend-consent" }, true);
+      try {
+        this.options.onSessionConfirmDeny?.(agentInfo || {});
+      } catch (e) {
+        this.app.debug.error(e);
+      }
       return;
     }
     this.sessionConfirmWindow = new ConfirmWindow(
@@ -445,6 +548,147 @@ export default class Assist {
       .then((answer) => this.answerSessionConfirm(answer, agentInfo))
       .catch(() => {}); // window removed without an answer
   };
+
+  private createConsentRequest(permission: SupportConsentPermission, agentInfo?: AgentInfo): SupportConsentRequest {
+    const info = this.app.getSessionInfo() as Record<string, unknown>;
+    return {
+      projectKey: String(this.app.getProjectKey?.() || info.projectKey || ""),
+      sessionId: String(this.app.getSessionID?.() || info.sessionID || ""),
+      userId: String(info.userID || ""),
+      agentId: String(agentInfo?.id || ""),
+      supportTeamId: this.options.supportTeamId,
+      agentName: typeof agentInfo?.name === "string" ? agentInfo.name : undefined,
+      agentEmail: typeof agentInfo?.email === "string" ? agentInfo.email : undefined,
+      permission,
+    };
+  }
+
+  private consentTokenId(token: string): string | null {
+    try {
+      const payload = token.split(".")[1];
+      if (!payload) return null;
+      const decoded = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+      return typeof decoded.jti === "string" ? decoded.jti : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private sendSupportConsentGrant(
+    agentId: string,
+    permission: SupportConsentPermission,
+    consentToken: string,
+  ): Promise<boolean> {
+    const tokenId = this.consentTokenId(consentToken);
+    if (!tokenId || !this.socket?.connected) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.supportConsentAckWaiters.delete(tokenId);
+        resolve(false);
+      }, 5000);
+      this.supportConsentAckWaiters.set(tokenId, { resolve, timer });
+      this.socket!.emit("support_consent_granted", {
+        meta: { tabId: this.app.getTabId() },
+        data: { agentId, permission, consentToken },
+      });
+    });
+  }
+
+  private settleSupportConsentGrant(tokenId: string | undefined, accepted: boolean) {
+    if (!tokenId) return;
+    const waiter = this.supportConsentAckWaiters.get(tokenId);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    this.supportConsentAckWaiters.delete(tokenId);
+    waiter.resolve(accepted);
+  }
+
+  private async authorizeNewAgent(agentSocketId: string, agentInfo: AgentInfo) {
+    const provider = this.options.supportConsentProvider;
+    if (!provider) {
+      this.restartTracking(() => this.remoteControl?.reconnect([agentSocketId]));
+      return;
+    }
+    const request = this.createConsentRequest("view", agentInfo);
+    try {
+      const grant = request.projectKey && request.sessionId && request.userId && request.agentId
+        ? await provider(request)
+        : { allowed: false };
+      if (grant.allowed && this.isUsableConsentGrant(grant) &&
+          await this.sendSupportConsentGrant(request.agentId, "view", grant.consentToken!)) {
+        this.sessionConfirmed = true;
+        sessionStorage.setItem(SS_CONFIRM_KEY, "1");
+        this.rejectedSupportConsentAgents.delete(`${request.agentId}:view`);
+        this.supportConsentTokens.set(`${request.agentId}:view`, {
+          permission: "view",
+          consentToken: grant.consentToken!,
+        });
+        this.emit("session_confirm_accepted", {
+          agentId: request.agentId,
+          source: "backend-consent",
+        }, true);
+        this.restartTracking(() => this.remoteControl?.reconnect([agentSocketId]));
+        return;
+      }
+    } catch (e) {
+      this.app.debug.warn("ShahrMan reconnect consent authorization failed", e);
+    }
+    this.rejectedSupportConsentAgents.add(`${request.agentId}:view`);
+    this.sessionConfirmed = false;
+    sessionStorage.removeItem(SS_CONFIRM_KEY);
+    this.requestSessionConfirm(agentInfo);
+  }
+
+  private async refreshSupportConsentTokens() {
+    const provider = this.options.supportConsentProvider;
+    if (!provider || !this.socket?.connected) return;
+    for (const [key] of [...this.supportConsentTokens]) {
+      const split = key.lastIndexOf(":");
+      const agentId = key.slice(0, split);
+      const permission = key.slice(split + 1) as SupportConsentPermission;
+      const agentInfo = Object.values(this.agents).find(
+        (agent) => String(agent.agentInfo?.id || "") === agentId,
+      )?.agentInfo;
+      if (!agentInfo) continue;
+      try {
+        const request = this.createConsentRequest(permission, agentInfo);
+        const grant = request.projectKey && request.sessionId && request.userId
+          ? await provider(request)
+          : { allowed: false };
+        if (grant.allowed && this.isUsableConsentGrant(grant) &&
+            await this.sendSupportConsentGrant(agentId, permission, grant.consentToken!)) {
+          this.supportConsentTokens.set(key, {
+            permission,
+            consentToken: grant.consentToken!,
+          });
+          continue;
+        }
+      } catch (e) {
+        this.app.debug.warn("ShahrMan consent refresh failed", e);
+      }
+      this.supportConsentTokens.delete(key);
+      this.emit("support_consent_revoked", { agentId, permission }, true);
+      this.rejectedSupportConsentAgents.add(`${agentId}:${permission}`);
+      if (permission === "control") this.remoteControl?.releaseControl();
+      else if (permission === "view") {
+        this.sessionConfirmed = false;
+        sessionStorage.removeItem(SS_CONFIRM_KEY);
+        this.requestSessionConfirm(agentInfo);
+      } else {
+        const peer = Object.keys(this.agents).find(
+          (id) => String(this.agents[id]?.agentInfo?.id || "") === agentId,
+        );
+        if (peer) this.calls.get(peer)?.close();
+      }
+    }
+  }
+
+  private isUsableConsentGrant(grant: SupportConsentResult): boolean {
+    if (!grant.consentToken || grant.consentToken.length > 8192 || grant.consentToken.split(".").length !== 3) return false;
+    if (!grant.expiresAt) return false;
+    const expiry = Date.parse(grant.expiresAt);
+    return Number.isFinite(expiry) && expiry > Date.now();
+  }
 
   private answerSessionConfirm = (
     answer: boolean,
@@ -458,7 +702,10 @@ export default class Assist {
       }
       this.sessionConfirmed = true;
       sessionStorage.setItem(SS_CONFIRM_KEY, "1");
-      this.emit("session_confirm_accepted", undefined, true);
+      this.emit("session_confirm_accepted", {
+        agentId: String(agentInfo?.id || ""),
+        source: "user-confirmation",
+      }, true);
       try {
         this.options.onSessionConfirmApprove?.(agentInfo || {});
       } catch (e) {
@@ -695,7 +942,7 @@ export default class Assist {
       randomizationFactor: 0.5,
     }));
     socket.onAny((...args) => {
-      if (args[0] === "messages" || args[0] === "UPDATE_SESSION") {
+      if (args[0] === "messages" || args[0] === "UPDATE_SESSION" || args[0] === "support_consent_granted") {
         return;
       }
       if (args[0] !== "webrtc_call_ice_candidate") {
@@ -708,10 +955,42 @@ export default class Assist {
 
     socket.on("connect", () => {
       this.armSocketStableReset();
+      void this.refreshSupportConsentTokens();
+      if (!this.supportConsentRefreshTimer && this.options.supportConsentProvider) {
+        this.supportConsentRefreshTimer = setInterval(() => {
+          void this.refreshSupportConsentTokens();
+        }, 30_000);
+      }
     });
 
     socket.on("disconnect", () => {
       this.clearSocketStableReset();
+      if (this.supportConsentRefreshTimer) clearInterval(this.supportConsentRefreshTimer);
+      this.supportConsentRefreshTimer = null;
+    });
+
+    socket.on("support_consent_verified", (data?: { tokenId?: string }) => {
+      this.settleSupportConsentGrant(data?.tokenId, true);
+    });
+
+    socket.on("support_consent_denied", (data?: { agentId?: string; permission?: SupportConsentPermission; tokenId?: string }) => {
+      this.settleSupportConsentGrant(data?.tokenId, false);
+      const agentId = String(data?.agentId || "");
+      const permission = data?.permission;
+      if (!agentId || !permission) return;
+      this.rejectedSupportConsentAgents.add(`${agentId}:${permission}`);
+      this.supportConsentTokens.delete(`${agentId}:${permission}`);
+      if (permission === "view") {
+        sessionStorage.removeItem(SS_CONFIRM_KEY);
+        this.sessionConfirmed = false;
+        const agent = Object.values(this.agents).find((item) => String(item.agentInfo?.id || "") === agentId);
+        this.requestSessionConfirm(agent?.agentInfo);
+      } else if (permission === "control") {
+        this.remoteControl?.releaseControl();
+      } else if (permission === "call") {
+        const peer = Object.keys(this.agents).find((id) => String(this.agents[id]?.agentInfo?.id || "") === agentId);
+        peer && this.calls.get(peer)?.close();
+      }
     });
 
     // stale socket with our tabId still in the room (page reload); socket.io
@@ -721,7 +1000,7 @@ export default class Assist {
       this.scheduleSocketReconnect();
     });
 
-    const onGrand = (id: string) => {
+    const onGrand = (id: string, backendConsent = false) => {
       if (!this.callUI) {
         this.callUI = new CallWindow(app.debug.error, this.options.callUITemplate, this.options.agentShortNames);
       }
@@ -731,10 +1010,11 @@ export default class Assist {
       this.agents[id] = {
         ...this.agents[id],
         onControlReleased: this.options.onRemoteControlStart(
-          this.agents[id]?.agentInfo,
+          backendConsent
+            ? { ...this.agents[id]?.agentInfo, __supportConsentSource: "backend-consent" }
+            : this.agents[id]?.agentInfo,
         ),
       };
-      this.emit("control_granted", id);
       this.annot = new AnnotationCanvas();
       this.annot.mount();
       return callingAgents.get(id);
@@ -749,6 +1029,9 @@ export default class Assist {
         }
         typeof cb === "function" && cb();
         this.emit("control_rejected", id);
+        const agentId = String(agent?.agentInfo?.id || "");
+        this.supportConsentTokens.delete(`${agentId}:control`);
+        this.emit("support_consent_revoked", { agentId, permission: "control" }, true);
       }
       if (this.annot != null) {
         this.annot.remove();
@@ -767,7 +1050,23 @@ export default class Assist {
 
     this.remoteControl = new RemoteControl(
       this.options,
-      onGrand,
+      (id, consentToken) => {
+        const name = onGrand(id, Boolean(consentToken));
+        const agentId = String(this.agents[id]?.agentInfo?.id || "");
+        if (consentToken) {
+          this.supportConsentTokens.set(`${agentId}:control`, {
+            permission: "control",
+            consentToken,
+          });
+        } else {
+          this.emit("support_manual_consent_granted", {
+            agentId,
+            agentSocketId: id,
+            permission: "control",
+          }, true);
+        }
+        return name;
+      },
       onRelease,
       (id) => this.emit("control_busy", id),
       (activeId?: string) =>
@@ -776,6 +1075,23 @@ export default class Assist {
           update: "rc",
           rcActive: activeId,
         }),
+      async (id) => {
+        const provider = this.options.supportConsentProvider;
+        const agent = this.agents[id]?.agentInfo;
+        if (!provider || !agent || this.rejectedSupportConsentAgents.has(`${String(agent.id)}:control`)) return null;
+        try {
+          const request = this.createConsentRequest("control", agent);
+          if (!request.projectKey || !request.sessionId || !request.userId || !request.agentId) return null;
+          const grant = await provider(request);
+          if (!grant.allowed || !this.isUsableConsentGrant(grant)) return null;
+          return await this.sendSupportConsentGrant(request.agentId, "control", grant.consentToken!)
+            ? grant.consentToken!
+            : null;
+        } catch (e) {
+          this.app.debug.warn("ShahrMan control consent authorization failed", e);
+          return null;
+        }
+      },
     );
 
     const onAcceptRecording = () => {
@@ -872,7 +1188,7 @@ export default class Assist {
         this.requestSessionConfirm(info);
         return;
       }
-      this.restartTracking(() => this.remoteControl?.reconnect([id]));
+      void this.authorizeNewAgent(id, info);
     });
 
     socket.on("AGENTS_INFO_CONNECTED", (agentsInfo: AgentInfo[]) => {
@@ -1146,7 +1462,7 @@ export default class Assist {
         // set the state to wait for confirmation
         this.setCallingState(CallingState.Requesting);
         // call the call confirmation window
-        confirmAnswer = requestCallConfirm();
+        confirmAnswer = requestCallConfirm(from);
         // sound notification of a call
         this.playNotificationSound();
 
@@ -1167,6 +1483,14 @@ export default class Assist {
           initiateCallEnd();
           this.options.onCallDeny?.();
           return;
+        }
+        const agentId = String(this.agents[from]?.agentInfo?.id || "");
+        if (agentId && !this.supportConsentTokens.has(`${agentId}:call`)) {
+          this.emit("support_consent_granted", {
+            agentId,
+            permission: "call",
+            source: "user-confirmation",
+          }, true);
         }
 
         // create a new RTCPeerConnection with ice server config
@@ -1264,7 +1588,15 @@ export default class Assist {
         // when everything is set, we change the state to true
         this.setCallingState(CallingState.True);
         if (!callEndCallback) {
-          callEndCallback = this.options.onCallStart?.();
+          const agentInfo = this.agents[from]?.agentInfo;
+          const backendConsent = this.supportConsentTokens.has(
+            `${String(agentInfo?.id || "")}:call`,
+          );
+          callEndCallback = this.options.onCallStart?.(
+            backendConsent
+              ? { ...agentInfo, __supportConsentSource: "backend-consent" }
+              : agentInfo,
+          );
         }
         const callingPeerIdsNow = Array.from(this.calls.keys());
         // in session storage we write down everyone with whom the call is established
@@ -1288,11 +1620,32 @@ export default class Assist {
     };
 
     // Functions for requesting confirmation, ending a call, notifying, etc.
-    const requestCallConfirm = () => {
+    const requestCallConfirm = async (agentSocketId: string): Promise<boolean> => {
       if (callConfirmAnswer) {
         // If confirmation has already been requested
         return callConfirmAnswer;
       }
+      const provider = this.options.supportConsentProvider;
+      const agentInfo = this.agents[agentSocketId]?.agentInfo;
+      if (provider && agentInfo && !this.rejectedSupportConsentAgents.has(`${String(agentInfo.id)}:call`)) {
+        try {
+          const request = this.createConsentRequest("call", agentInfo);
+          if (request.projectKey && request.sessionId && request.userId && request.agentId) {
+            const grant = await provider(request);
+            if (grant.allowed && this.isUsableConsentGrant(grant) &&
+                await this.sendSupportConsentGrant(request.agentId, "call", grant.consentToken!)) {
+              this.supportConsentTokens.set(`${request.agentId}:call`, {
+                permission: "call",
+                consentToken: grant.consentToken!,
+              });
+              return true;
+            }
+          }
+        } catch (e) {
+          this.app.debug.warn("ShahrMan call consent authorization failed", e);
+        }
+      }
+      if (provider) return false;
       callConfirmWindow = new ConfirmWindow(
         callConfirmDefault(
           this.options.callConfirm || {
@@ -1396,6 +1749,13 @@ export default class Assist {
 
   // clear all data
   private clean() {
+    if (this.supportConsentRefreshTimer) clearInterval(this.supportConsentRefreshTimer);
+    this.supportConsentRefreshTimer = null;
+    for (const [tokenId, waiter] of this.supportConsentAckWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+      this.supportConsentAckWaiters.delete(tokenId);
+    }
     this.closeSessionConfirmWindow();
     // sometimes means new agent connected, so we keep id for control
     this.remoteControl?.releaseControl(false, true);
