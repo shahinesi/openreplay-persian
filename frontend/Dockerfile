@@ -21,6 +21,7 @@ COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
 # Default step in docker build
 FROM cgr.dev/chainguard/nginx
 LABEL maintainer=Rajesh<rajesh@openreplay.com>
+LABEL org.opencontainers.image.source="https://github.com/shahinesi/openreplay-persian"
 ARG GIT_SHA
 LABEL GIT_SHA=$GIT_SHA
 COPY --from=builder /work/frontend/public /var/www/openreplay

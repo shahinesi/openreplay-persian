@@ -1,11 +1,11 @@
 import './_slim.js'
 
 import type { App, } from '@openreplay/tracker'
-import type { Options, } from './Assist.js'
+import type { Options, SupportConsentProvider, SupportConsentRequest, SupportConsentResult, SupportConsentPermission, } from './Assist.js'
 import Assist, { Autostart, } from './Assist.js'
 
 export { Autostart, }
-export type { Options, }
+export type { Options, SupportConsentProvider, SupportConsentRequest, SupportConsentResult, SupportConsentPermission, }
 
 
 export default function(opts?: Partial<Options>) {

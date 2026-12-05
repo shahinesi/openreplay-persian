@@ -1,3 +1,4 @@
+/* Modified in the ShahrMan OpenReplay fork; original Assist Server is ELv2. */
 const {
     extractPeerId,
 } = require("./helper");
@@ -8,6 +9,7 @@ const {
     errorHandler,
     agentCanCall,
     agentMaySend,
+    verifySupportConsent,
 } = require("./assistHelper");
 const {
     startAssist,
@@ -21,8 +23,60 @@ const {
     IncreaseTotalWSConnections,
     IncreaseTotalRooms,
 } = require('../utils/metrics');
+/* Modified in the ShahrMan OpenReplay fork; original Assist Server is ELv2. */
 const {logger} = require('./logger');
 const deepMerge = require('@fastify/deepmerge')({all: true});
+const supportConsents = new Map();
+const revokedConsentTokens = new Map();
+const consumedConsentTokens = new Map();
+
+function pruneConsentTokens(now = Math.floor(Date.now() / 1000)) {
+    for (const [jti, expiresAt] of revokedConsentTokens) {
+        if (expiresAt <= now) revokedConsentTokens.delete(jti);
+    }
+    for (const [jti, expiresAt] of consumedConsentTokens) {
+        if (expiresAt <= now) consumedConsentTokens.delete(jti);
+    }
+}
+const SENSITIVE_SESSION_EVENTS = new Set(['messages', 'messages_gz']);
+
+function consentKey(roomId, agentId) {
+    return `${roomId}:${agentId}`;
+}
+
+function getAgentConsent(roomId, agentId, permission) {
+    const scopes = supportConsents.get(consentKey(roomId, agentId));
+    const grant = scopes && scopes.get(permission);
+    if (!grant) return false;
+    if (grant.exp && grant.exp <= Math.floor(Date.now() / 1000)) {
+        scopes.delete(permission);
+        if (!scopes.size) supportConsents.delete(consentKey(roomId, agentId));
+        return false;
+    }
+    return true;
+}
+
+function putAgentConsent(roomId, agentId, permission, claims = {}) {
+    const key = consentKey(roomId, agentId);
+    if (!supportConsents.has(key)) supportConsents.set(key, new Map());
+    supportConsents.get(key).set(permission, claims);
+}
+
+function revokeAgentConsent(roomId, agentId, permission) {
+    const key = consentKey(roomId, agentId);
+    const scopes = supportConsents.get(key);
+    if (!scopes) return;
+    const grant = scopes.get(permission);
+    if (grant?.jti && grant?.exp) revokedConsentTokens.set(grant.jti, grant.exp);
+    scopes.delete(permission);
+    if (!scopes.size) supportConsents.delete(key);
+}
+
+async function findAgentById(io, roomId, agentId) {
+    const connected = await io.in(roomId).fetchSockets();
+    return connected.find(socket => socket.handshake.query.identity === IDENTITIES.agent &&
+        String(socket.data?.supportAgentId || '') === String(agentId));
+}
 
 const findSessionSocketId = async (io, roomId, tabId) => {
     let pickFirstSession = tabId === undefined;
@@ -94,6 +148,17 @@ async function onConnect(socket) {
         return socket.disconnect();
     }
     processNewSocket(socket);
+    if (socket.handshake.query.identity === IDENTITIES.agent) {
+        socket.data.supportAgentId = socket.decoded?.agentId === undefined
+            ? ''
+            : String(socket.decoded.agentId);
+        socket.data.supportProjectId = socket.decoded?.projectId;
+        socket.data.supportCanView = socket.decoded?.canView !== false;
+        socket.data.supportCanControl = socket.decoded?.canControl === undefined
+            ? socket.decoded?.canCall !== false
+            : socket.decoded.canControl === true;
+        socket.data.supportCanCall = socket.decoded?.canCall !== false;
+    }
     IncreaseTotalWSConnections(socket.handshake.query.identity);
 
     const io = getServer();
@@ -142,6 +207,25 @@ async function onConnect(socket) {
                 return socket.disconnect();
             }
             socket.handshake.query.agentID = socket.handshake.query.agentInfo?.id;
+            // Identity fields come from the API-signed agent JWT, not the
+            // client-controlled handshake payload.
+            if (socket.decoded?.agentId !== undefined) {
+                socket.handshake.query.agentInfo.id = socket.decoded.agentId;
+                const numericAgentId = Number(socket.decoded.agentId);
+                if (Number.isSafeInteger(numericAgentId) && numericAgentId > 0) {
+                    socket.handshake.query.agentInfo.id = numericAgentId;
+                }
+                socket.handshake.query.agentInfo.name = socket.decoded.agentName || '';
+                socket.handshake.query.agentInfo.email = socket.decoded.agentEmail || '';
+                socket.handshake.query.agentID = socket.decoded.agentId;
+                socket.data.supportAgentId = String(socket.decoded.agentId);
+                socket.data.supportProjectId = socket.decoded.projectId;
+                socket.data.supportCanView = socket.decoded.canView !== false;
+                socket.data.supportCanControl = socket.decoded.canControl === undefined
+                    ? socket.decoded.canCall !== false
+                    : socket.decoded.canControl === true;
+                socket.data.supportCanCall = socket.decoded.canCall !== false;
+            }
             // Stats
             startAssist(socket, socket.handshake.query.agentID);
         }
@@ -236,10 +320,94 @@ async function onAny(socket, eventName, ...args) {
     }
     args[0] = updateSessionData(socket, args[0])
     if (socket.handshake.query.identity === IDENTITIES.session) {
+        const io = getServer();
+        const eventData = args[0]?.data;
+        const roomId = socket.handshake.query.roomId;
+        if (eventName === 'support_consent_granted') {
+            pruneConsentTokens();
+            if (eventData?.source === 'user-confirmation' && eventData?.permission === 'call') {
+                const agentId = String(eventData?.agentId || '');
+                const agent = agentId ? await findAgentById(io, roomId, agentId) : null;
+                if (agent?.data?.supportCanCall) putAgentConsent(roomId, agentId, 'call', { exp: Math.floor(Date.now() / 1000) + 1800, source: 'user-confirmation' });
+                else return;
+            } else {
+            const claims = verifySupportConsent(eventData?.consentToken);
+            const agentId = String(eventData?.agentId || '');
+            const authorizedAgent = claims ? await findAgentById(io, roomId, agentId) : null;
+            if (!claims || !authorizedAgent || String(claims.projectId) !== String(authorizedAgent.data?.supportProjectId) ||
+                claims.permission !== eventData?.permission ||
+                authorizedAgent.data?.[`supportCan${claims?.permission === 'view' ? 'View' : claims?.permission === 'control' ? 'Control' : 'Call'}`] !== true ||
+                revokedConsentTokens.has(claims.jti) ||
+                consumedConsentTokens.has(claims.jti) ||
+                claims.agentId !== agentId || claims.sessionId !== String(socket.handshake.query.sessId) ||
+                claims.projectKey !== String(socket.handshake.query.projectKey) ||
+                claims.userId !== String(socket.handshake.query.sessionInfo?.userID || '')) {
+                logger.warn('Rejected invalid ShahrMan consent grant');
+                socket.emit('support_consent_denied', { agentId, permission: eventData?.permission, tokenId: claims?.jti });
+                return;
+            }
+            // A signed grant is single-use. The browser requests a fresh token
+            // for reconnect/refresh, so replaying the same jti is unnecessary.
+            consumedConsentTokens.set(claims.jti, claims.exp);
+            putAgentConsent(roomId, agentId, claims.permission, claims);
+            socket.emit('support_consent_verified', {
+                agentId,
+                permission: claims.permission,
+                tokenId: claims.jti,
+            });
+            }
+        } else if (eventName === 'support_consent_revoked') {
+            if (['view', 'control', 'call'].includes(eventData?.permission)) {
+                const agentId = String(eventData?.agentId || '');
+                revokeAgentConsent(roomId, agentId, eventData.permission);
+                if (eventData.permission === 'view') {
+                    revokeAgentConsent(roomId, agentId, 'control');
+                    revokeAgentConsent(roomId, agentId, 'call');
+                }
+            }
+        } else if (eventName === 'session_confirm_accepted') {
+            const agentId = String(eventData?.agentId || '');
+            const agent = agentId ? await findAgentById(io, roomId, agentId) : null;
+            if (eventData?.source === 'user-confirmation' && agent && agent.data?.supportAgentId === agentId && agent.data?.supportCanView) {
+                putAgentConsent(roomId, agentId, 'view', { exp: Math.floor(Date.now() / 1000) + 1800, source: 'user-confirmation' });
+            }
+        } else if (eventName === 'support_manual_consent_granted') {
+            const agentSocketId = String(eventData?.agentSocketId || '');
+            const agents = await io.in(roomId).fetchSockets();
+            const agent = agents.find(item => item.id === agentSocketId && item.handshake.query.identity === IDENTITIES.agent);
+            if (agent && eventData?.permission === 'control' &&
+                String(agent.data?.supportAgentId || '') === String(eventData?.agentId || '') &&
+                agent.data?.supportCanControl) {
+                putAgentConsent(roomId, String(agent.data.supportAgentId), 'control', { exp: Math.floor(Date.now() / 1000) + 1800, source: 'user-confirmation' });
+            }
+        } else if (eventName === 'control_rejected') {
+            const agentSocketId = String(eventData || '');
+            const agents = await io.in(roomId).fetchSockets();
+            const agent = agents.find(item => item.id === agentSocketId && item.handshake.query.identity === IDENTITIES.agent);
+            if (agent?.data?.supportAgentId) {
+                revokeAgentConsent(roomId, String(agent.data.supportAgentId), 'control');
+            }
+        } else if (eventName === 'call_end') {
+            const agentId = String(eventData?.fromAgentId || eventData || '');
+            if (agentId) revokeAgentConsent(roomId, agentId, 'call');
+        }
         logger.debug(`received event:${eventName}, from:${socket.handshake.query.identity}, sending message to room:${socket.handshake.query.roomId}`);
-        socket.to(socket.handshake.query.roomId).emit(eventName, args[0]);
+        if (SENSITIVE_SESSION_EVENTS.has(eventName)) {
+            const agents = await io.in(roomId).fetchSockets();
+            for (const agent of agents) {
+                if (agent.handshake.query.identity === IDENTITIES.agent &&
+                    getAgentConsent(roomId, String(agent.data?.supportAgentId || ''), 'view')) {
+                    io.to(agent.id).emit(eventName, args[0]);
+                }
+            }
+        } else {
+            socket.to(roomId).emit(eventName, args[0]);
+        }
     } else {
-        if (!agentMaySend(socket, eventName)) {
+        const agentId = String(socket.data?.supportAgentId || '');
+        const hasControlConsent = getAgentConsent(socket.handshake.query.roomId, agentId, 'control');
+        const hasCallConsent = getAgentConsent(socket.handshake.query.roomId, agentId, 'call');
+        if (!agentMaySend(socket, eventName, hasControlConsent, hasCallConsent)) {
             logger.debug(`${socket.id} has no call permission, dropping event:${eventName}`);
             return;
         }
@@ -253,6 +421,11 @@ async function onAny(socket, eventName, ...args) {
             io.to(socket.id).emit(EVENTS_DEFINITION.emit.NO_SESSIONS);
         } else {
             logger.debug("message sent");
+            if (eventName === 'release_control') {
+                revokeAgentConsent(socket.handshake.query.roomId, agentId, 'control');
+            } else if (eventName === 'call_end') {
+                revokeAgentConsent(socket.handshake.query.roomId, agentId, 'call');
+            }
             io.to(socketId).emit(eventName, socket.id, args[0]);
         }
     }

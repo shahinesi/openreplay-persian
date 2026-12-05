@@ -71,6 +71,20 @@ describe('RemoteControl', () => {
     expect(remoteControl.mouse).toBeDefined()
   })
 
+  test('auto grants control only after the backend provider returns a scoped token', async () => {
+    const id = 'agent123'
+    const provider = jest.fn((_agentId: string) => Promise.resolve('signed-control-grant'))
+    remoteControl = new RemoteControl(options, onGrand, onRelease, onBusy, () => null, provider)
+
+    remoteControl.requestControl(id)
+    await Promise.resolve()
+
+    expect(provider).toHaveBeenCalledWith(id)
+    expect(confirmWindowMountMock).not.toHaveBeenCalled()
+    expect(remoteControl.status).toBe(RCStatus.Enabled)
+    expect(onGrand).toHaveBeenCalledWith(id, 'signed-control-grant')
+  })
+
   test('should release control when calling releaseControl method', () => {
     const isDenied = true
     remoteControl['confirm'] = { remove: jest.fn(), } as unknown as ConfirmWindow

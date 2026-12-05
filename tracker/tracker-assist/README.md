@@ -1,5 +1,9 @@
 # OpenReplay  Assist
 
+## ShahrMan Fork Build
+
+ShahrMan's native consent-provider extension is packaged as `@openreplay/tracker-assist-persian` from this repository's release artifact. Build from the repository root with `cd tracker/tracker-assist && bun run build`, then create the tarball with `npm pack`. Pin that artifact in the consumer lockfile; the public `@openreplay/tracker-assist` package does not implement this provider.
+
 OpenReplay Assist Plugin allows you to support your users by seeing their live screen and instantly hopping on call (WebRTC) with them without requiring any 3rd-party screen sharing software.
 
 ## Documentation
@@ -9,7 +13,7 @@ For launch options and available public methods, [refer to the documentation](ht
 ## Installation
 
 ```bash
-npm i @openreplay/tracker-assist
+npm i @openreplay/tracker-assist-persian
 ```
 OR
 ```bash
@@ -88,8 +92,17 @@ trackerAssist({
   ignoreAnonymous?: boolean;
   autostart?: Autostart; // 'disabled' | 'continuation' | 'auto'
   requestConfirm?: boolean;
+  supportTeamId?: string;
+  supportConsentProvider?: (request: SupportConsentRequest) => Promise<{
+    allowed: boolean;
+    consentToken?: string;
+    expiresAt?: string;
+    reason?: string;
+  }>;
 })
 ```
+
+`SupportConsentRequest` contains the authenticated tracker session identifiers, the Assist agent identity, an optional support-team identifier, and one permission (`view`, `control`, or `call`). When the provider returns `allowed: true` with a signed, short-lived JWT and a valid `expiresAt`, Assist accepts the matching view or control request without showing its built-in confirmation. The Assist server must independently verify that token and its session, project, agent, permission, and expiry claims before forwarding data or control events. Missing, invalid, expired, or denied grants retain the built-in confirmation flow; a client callback alone is not server authorization. Never put signing keys in the browser.
 
 - `agentShortNames`: When `true`, only the first part of an agent's name is shown in the call popup (e.g. `"John Doe"` → `"John"`). Defaults to `false`.
 - `ignoreAnonymous`: When `true`, assist postpones connecting until a `userID` is set on the session (via `tracker.setUserID(...)`). Anonymous sessions won't appear as live until identified. Defaults to `false`.

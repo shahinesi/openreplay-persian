@@ -68,8 +68,7 @@ describe('Assist — peer connection cleanup', () => {
 
     assist.clean()
 
-    expect(clearIntervalSpy).toHaveBeenCalledWith(111)
-    expect(clearIntervalSpy).toHaveBeenCalledWith(222)
+    expect(clearIntervalSpy.mock.calls.map(([handle]) => handle)).toEqual([111, 222])
     expect(assist.canvasNodeCheckers.size).toBe(0)
     clearIntervalSpy.mockRestore()
   })
@@ -470,6 +469,62 @@ describe('Assist — requestConfirm popup flow (socket)', () => {
     expect(app.stop).not.toHaveBeenCalled()
   })
 
+  test('valid ShahrMan view consent suppresses the built-in popup and releases the snapshot', async () => {
+    app.getSessionInfo.mockReturnValue({ userID: 'shahrman-session-ref' })
+    app.getProjectKey = jest.fn(() => 'project-1')
+    app.getSessionID = jest.fn(() => 'session-1')
+    fakeSocket.connected = true
+    fakeSocket.emit.mockImplementation((event: string) => {
+      if (event === 'support_consent_granted') {
+        handlers.support_consent_verified({ tokenId: 'jti-1' })
+      }
+    })
+    const supportConsentProvider = jest.fn((_request: Record<string, unknown>) => Promise.resolve({
+      allowed: true,
+      consentToken: 'e30.eyJqdGkiOiJqdGktMSJ9.signature',
+      expiresAt: new Date(Date.now() + 30_000).toISOString(),
+    }))
+    startAssist({ supportConsentProvider, supportTeamId: 'team-1' })
+
+    handlers.NEW_AGENT('agent-1', agentInfo)
+    await flush()
+    await flush()
+
+    expect(supportConsentProvider.mock.calls[0]?.[0]).toEqual({
+      projectKey: 'project-1',
+      sessionId: 'session-1',
+      userId: 'shahrman-session-ref',
+      agentId: '1',
+      supportTeamId: 'team-1',
+      agentName: 'Agent',
+      agentEmail: 'a@a',
+      permission: 'view',
+    })
+    expect(wrapper()).toBe(null)
+    expect(fakeSocket.emit).toHaveBeenCalledWith('support_consent_granted', expect.objectContaining({
+      data: expect.objectContaining({ permission: 'view', consentToken: 'e30.eyJqdGkiOiJqdGktMSJ9.signature' }),
+    }))
+    expect(fakeSocket.emit).toHaveBeenCalledWith('session_confirm_accepted', expect.anything())
+  })
+
+  test('configured ShahrMan provider fails closed without opening an OpenReplay popup', async () => {
+    app.getSessionInfo.mockReturnValue({ userID: 'shahrman-session-ref' })
+    app.getProjectKey = jest.fn(() => 'project-1')
+    app.getSessionID = jest.fn(() => 'session-1')
+    const supportConsentProvider = jest.fn(() => Promise.resolve({
+      allowed: false,
+      reason: 'CONSENT_DENIED',
+    }))
+    startAssist({ supportConsentProvider })
+
+    handlers.NEW_AGENT('agent-1', agentInfo)
+    await flush()
+    await flush()
+
+    expect(wrapper()).toBe(null)
+    expect(fakeSocket.emit).toHaveBeenCalledWith('session_confirm_rejected', expect.anything())
+  })
+
   test('approving the popup emits accepted, opens the gate and restarts tracking', async () => {
     const onSessionConfirmApprove = jest.fn()
     startAssist({ onSessionConfirmApprove, })
@@ -482,7 +537,7 @@ describe('Assist — requestConfirm popup flow (socket)', () => {
     expect(sessionStorage.getItem(SS_CONFIRM_KEY)).toBe('1')
     expect(fakeSocket.emit).toHaveBeenCalledWith('session_confirm_accepted', {
       meta: { tabId: 'tab-1', },
-      data: undefined,
+      data: { agentId: '1', source: 'user-confirmation', },
     })
     expect(onSessionConfirmApprove).toHaveBeenCalledWith(agentInfo)
     // restart began: full snapshot will be resent to agents

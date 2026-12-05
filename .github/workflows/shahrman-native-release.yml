@@ -1,0 +1,90 @@
+name: ShahrMan Native OpenReplay Artifacts
+
+on:
+  push:
+    branches:
+      - codex/shahrman-native-consent
+    paths:
+      - assist/**
+      - backend/**
+      - frontend/**
+      - tracker/**
+      - .github/workflows/shahrman-native-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.7
+
+      - name: Login to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Set immutable artifact tags
+        run: |
+          echo "IMAGE_TAG=shahrman-${GITHUB_SHA}" >> "$GITHUB_ENV"
+          echo "DOCKER_REPO=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "PACKAGE_TAG=tracker-assist-persian-v11.0.21-persian.0-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+
+      - name: Build and test Tracker Assist package
+        working-directory: tracker
+        run: |
+          bun install --frozen-lockfile
+          cd tracker
+          bun run build
+          cd ../tracker-assist
+          bun run build
+          bun run test --runInBand
+          npm pack --pack-destination "$RUNNER_TEMP"
+
+      - name: Build and publish OpenReplay API image
+        working-directory: backend
+        env:
+          ARCH: amd64
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          DOCKER_REPO: ${{ env.DOCKER_REPO }}
+          PUSH_IMAGE: "1"
+        run: bash ./build.sh "" api
+
+      - name: Build and publish OpenReplay frontend image
+        working-directory: frontend
+        env:
+          ARCH: amd64
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          DOCKER_REPO: ${{ env.DOCKER_REPO }}
+          PUSH_IMAGE: "1"
+        run: bash ./build.sh
+
+      - name: Build and publish Assist Server image
+        working-directory: assist
+        env:
+          ARCH: amd64
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          DOCKER_REPO: ${{ env.DOCKER_REPO }}
+          PUSH_IMAGE: "1"
+        run: bash ./build.sh
+
+      - name: Publish pinned Assist package release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE_TAG: ${{ env.PACKAGE_TAG }}
+        run: |
+          gh release create "$PACKAGE_TAG" \
+            "$RUNNER_TEMP/openreplay-tracker-assist-persian-11.0.21-persian.0.tgz" \
+            --target "$GITHUB_SHA" \
+            --title "Tracker Assist Persian 11.0.21-persian.0 (${GITHUB_SHA:0:12})" \
+            --notes "ShahrMan-specific OpenReplay Assist package built from this Fork commit."

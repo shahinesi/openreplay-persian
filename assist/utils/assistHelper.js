@@ -1,3 +1,4 @@
+/* Modified in the ShahrMan OpenReplay fork; original Assist Server is ELv2. */
 const jwt = require('jsonwebtoken');
 const uaParser = require('ua-parser-js');
 const {geoip} = require('./geoIP');
@@ -22,13 +23,15 @@ const EVENTS_DEFINITION = {
 };
 
 const CALL_EVENTS = new Set([
-    '_agent_name', 'call_end', 'videofeed',
+    'videofeed',
     'webrtc_call_offer', 'webrtc_call_answer', 'webrtc_call_ice_candidate',
-    'request_control', 'release_control',
-    'click', 'scroll', 'move', 'input', 'focus', 'select', 'drag', 'startDrag', 'stopDrag',
-    'startAnnotation', 'moveAnnotation', 'stopAnnotation',
     'WEBRTC_AGENT_CALL',
-    's_call_started', 's_call_ended', 's_control_started', 's_control_ended', 's_recording_started', 's_recording_ended',
+    's_call_started', 's_call_ended', 's_recording_started', 's_recording_ended',
+]);
+const CONTROL_EVENTS = new Set([
+    'request_control', 'release_control', 'click', 'scroll', 'move', 'input', 'focus', 'select',
+    'drag', 'startDrag', 'stopDrag', 'startAnnotation', 'moveAnnotation',
+    'stopAnnotation', 's_control_started', 's_control_ended',
 ]);
 
 // Tokens issued before the claim existed carry no canCall and keep working.
@@ -36,8 +39,54 @@ function agentCanCall(socket) {
     return !(socket.decoded && socket.decoded.canCall === false);
 }
 
-function agentMaySend(socket, eventName) {
+function agentCanControl(socket) {
+    if (!socket.decoded) return true;
+    if (socket.decoded.canControl !== undefined) return socket.decoded.canControl === true;
+    return agentCanCall(socket);
+}
+
+function agentMaySend(socket, eventName, hasControlConsent = false, hasCallConsent = false) {
+    // Let terminal notifications through after revocation so the remote UI can
+    // leave its active state immediately.
+    if (['call_end', 's_call_ended', 's_recording_ended', 'release_control', 's_control_ended'].includes(eventName)) return true;
+    if (CONTROL_EVENTS.has(eventName)) {
+        if (eventName === 'request_control') return agentCanControl(socket);
+        return agentCanControl(socket) && hasControlConsent;
+    }
+    if (CALL_EVENTS.has(eventName)) {
+        return agentCanCall(socket) && hasCallConsent;
+    }
+    if (eventName === '_agent_name') return true;
     return agentCanCall(socket) || !CALL_EVENTS.has(eventName);
+}
+
+function verifySupportConsent(token) {
+    const secret = process.env.SHAHRMAN_CONSENT_JWT_SECRET;
+    if (!secret || typeof token !== 'string' || token.length > 8192) return null;
+    try {
+        const claims = jwt.verify(token, secret, {
+            algorithms: ['HS256'],
+            issuer: 'shahrman.remote-support',
+            audience: 'openreplay:assist-consent',
+        });
+        if (!claims || typeof claims !== 'object') return null;
+        if (!['view', 'control', 'call'].includes(claims.permission)) return null;
+        if (typeof claims.consentId !== 'string' || !claims.consentId) return null;
+        if (typeof claims.jti !== 'string' || !claims.jti) return null;
+        if (typeof claims.agentId !== 'string' || !claims.agentId) return null;
+        if (typeof claims.projectId !== 'number' && typeof claims.projectId !== 'string') return null;
+        if (typeof claims.sessionId !== 'string' || !claims.sessionId) return null;
+        if (typeof claims.projectKey !== 'string' || !claims.projectKey) return null;
+        if (typeof claims.userId !== 'string' || !claims.userId) return null;
+        const now = Math.floor(Date.now() / 1000);
+        if (!Number.isInteger(claims.iat) || !Number.isInteger(claims.exp) ||
+            claims.exp <= now || claims.iat > now + 30 || claims.exp <= claims.iat ||
+            claims.exp - claims.iat > 300 || !Array.isArray(claims.scope) ||
+            !claims.scope.includes(claims.permission)) return null;
+        return claims;
+    } catch (_) {
+        return null;
+    }
 }
 
 EVENTS_DEFINITION.emit = {
@@ -220,6 +269,8 @@ module.exports = {
     socketConnexionTimeout,
     errorHandler,
     agentCanCall,
+    agentCanControl,
     agentMaySend,
+    verifySupportConsent,
     authorizer: {generateAccessToken, check}
 };

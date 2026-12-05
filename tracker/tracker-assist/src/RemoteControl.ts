@@ -24,10 +24,11 @@ export default class RemoteControl {
 
   constructor(
     private readonly options: AssistOptions,
-    private readonly onGrand: (id: string) => string | undefined,
+    private readonly onGrand: (id: string, consentToken?: string) => string | undefined,
     private readonly onRelease: (id?: string | null, isDenied?: boolean) => void,
     private readonly onBusy: (id?: string) => void,
     private readonly updateState: (activeId?: string) => void,
+    private readonly authorizeControl?: (id: string) => Promise<string | null>,
   ) {}
 
   reconnect(ids: string[]) {
@@ -56,6 +57,32 @@ export default class RemoteControl {
     }, 30000)
     this.agentID = id
     this.status = RCStatus.Requesting
+    if (this.authorizeControl) {
+      void this.authorizeControl(id).then((consentToken) => {
+        if (this.agentID !== id || this.status !== RCStatus.Requesting) return;
+        if (consentToken) {
+          this.grantControl(id, false, consentToken)
+          return
+        }
+        if (this.options.supportConsentProvider) {
+          this.releaseControl(true)
+          return
+        }
+        this.showControlConfirm(id)
+      }).catch((e) => {
+        console.warn("OpenReplay Assist consent provider failed", e)
+        if (this.agentID === id && this.status === RCStatus.Requesting) {
+          if (this.options.supportConsentProvider) this.releaseControl(true)
+          else this.showControlConfirm(id)
+        }
+      })
+      return
+    }
+    this.showControlConfirm(id)
+  }
+
+  private showControlConfirm(id: string) {
+    if (this.agentID !== id || this.status !== RCStatus.Requesting) return
     this.confirm = new ConfirmWindow(controlConfirmDefault(this.options.controlConfirm))
     this.confirm.mount().then(allowed => {
       if (allowed) {
@@ -91,11 +118,13 @@ export default class RemoteControl {
     }
   }
 
-  grantControl = (id: string, skipUpdate?: boolean) => {
+  grantControl = (id: string, skipUpdate?: boolean, consentToken?: string) => {
     this.agentID = id
     this.status = RCStatus.Enabled
     sessionStorage.setItem(this.options.session_control_peer_key, id)
-    const agentName = this.onGrand(id)
+    const agentName = consentToken === undefined
+      ? this.onGrand(id)
+      : this.onGrand(id, consentToken)
     if (this.mouse) {
       this.resetMouse()
     }
