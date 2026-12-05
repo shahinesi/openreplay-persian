@@ -90,6 +90,11 @@ func (a *proxyImpl) GetLiveSessionByID(projID uint32, sessID uint64, agentID, ag
 	}
 
 	response.Data["live"] = true
+	// The live session payload originates from the tracker socket and may not
+	// carry project context in every Assist response. The agent player builds
+	// its websocket room from this field, so always use the authoritative
+	// project key resolved by the API instead of relying on client metadata.
+	response.Data["projectKey"] = proj.ProjectKey
 	if token, err := agentToken(a.cfg, projID, proj.ProjectKey, sessID, agentID, agentName, agentEmail, canView, canControl, canCall); err != nil {
 		a.log.Error(context.Background(), "[proxy] GetLiveSessionByID: %v", err)
 	} else {
